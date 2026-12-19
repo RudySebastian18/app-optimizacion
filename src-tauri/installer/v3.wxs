@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <Property Id="V3WEBVIEW">
+      <RegistrySearch Id="V3WebViewMachine64" Root="HKLM" Key="SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" Name="pv" Type="raw" />
+      <RegistrySearch Id="V3WebViewMachine" Root="HKLM" Key="SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" Name="pv" Type="raw" />
+      <RegistrySearch Id="V3WebViewUser" Root="HKCU" Key="SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" Name="pv" Type="raw" />
+    </Property>
+    <Condition Message="Se requiere Microsoft Edge WebView2 Runtime instalado para ejecutar AppOptimizacion.">Installed OR V3WEBVIEW</Condition>
+    <!-- Keep the standard InstallDir dialog. Do not reset the selected path or
+         change permissions on an existing folder chosen by the user. -->
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="MachineInstallRegistration" Guid="CB551347-971C-414F-AF12-7F4333BC07C9" Win64="yes">
+        <RegistryValue Root="HKLM" Key="Software\Rudy\AppOptimizacion" Name="InstallDir" Type="string" Value="[INSTALLDIR]" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+    <CustomAction Id="V3RemoveHelpers" FileKey="Path" ExeCommand="--remove-all-helpers" Execute="deferred" Impersonate="no" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="V3RemoveHelpers" Before="RemoveFiles">REMOVE="ALL"</Custom>
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>

@@ -1,6 +1,15 @@
+mod cleaning;
+mod privileged;
+mod runtime;
+mod startup;
+use cleaning::{clean_temp_category, get_temp_categories};
+use startup::{get_startup_programs, toggle_startup_program};
+use std::fs;
+use std::path::Path;
 use std::sync::Mutex;
 use sysinfo::System;
 use tauri::Emitter;
+use tauri::Manager;
 
 use std::collections::{HashMap, VecDeque};
 
@@ -16,6 +25,7 @@ struct ProcessHistory {
 struct AppState {
     sys: Mutex<System>,
     history: Mutex<HashMap<String, ProcessHistory>>,
+    snapshot: Mutex<Option<runtime::Snapshot>>,
 }
 
 #[tauri::command]
@@ -23,7 +33,7 @@ fn greet(name: &str) -> String {
     format!("Hello, {}! You've been greeted from Rust!", name)
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 struct SystemInfo {
     total_ram_mb: u64,
     used_ram_mb: u64,
@@ -32,8 +42,7 @@ struct SystemInfo {
 
 #[tauri::command]
 fn get_system_info(state: tauri::State<AppState>) -> SystemInfo {
-    let mut sys = state.sys.lock().unwrap();
-    sys.refresh_all();
+    let sys = state.sys.lock().unwrap();
 
     SystemInfo {
         total_ram_mb: sys.total_memory() / 1024 / 1024,
@@ -42,9 +51,10 @@ fn get_system_info(state: tauri::State<AppState>) -> SystemInfo {
     }
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 struct ProcessInfo {
     pid: u32,
+    start_time: u64,
     name: String,
     memory_mb: u64,
     cpu_usage: f32,
@@ -76,32 +86,31 @@ fn is_protected(name: &str) -> bool {
 
 #[tauri::command]
 fn get_processes(state: tauri::State<AppState>) -> Vec<ProcessInfo> {
-    let mut sys = state.sys.lock().unwrap();
-    sys.refresh_all();
+    let sys = state.sys.lock().unwrap();
 
     let mut processes: Vec<ProcessInfo> = sys
         .processes()
         .iter()
         .map(|(pid, process)| {
-            let name = process.name().to_string_lossy().to_string();
+            let name: String = process.name().to_string_lossy().into_owned();
             ProcessInfo {
                 pid: pid.as_u32(),
+                start_time: process.start_time(),
                 protected: is_protected(&name),
                 name,
                 memory_mb: process.memory() / 1024 / 1024,
-                cpu_usage: process.cpu_usage(),
+                cpu_usage: process.cpu_usage() / sys.cpus().len().max(1) as f32,
             }
         })
         .collect();
 
     processes.sort_by(|a, b| b.memory_mb.cmp(&a.memory_mb));
-    processes.truncate(20);
 
     processes
 }
 
 #[tauri::command]
-fn kill_process(state: tauri::State<AppState>, pid: u32) -> Result<(), String> {
+fn kill_process(state: tauri::State<AppState>, pid: u32, start_time: u64) -> Result<(), String> {
     let mut sys = state.sys.lock().unwrap();
     sys.refresh_all();
 
@@ -116,8 +125,14 @@ fn kill_process(state: tauri::State<AppState>, pid: u32) -> Result<(), String> {
     };
 
     let name = process.name().to_string_lossy().to_string();
+    if process.start_time() != start_time {
+        return Err("El PID pertenece ahora a otro proceso. Actualiza la lista.".into());
+    }
     if is_protected(&name) {
-        return Err(format!("\"{}\" es un proceso protegido del sistema y no puede cerrarse.", name));
+        return Err(format!(
+            "\"{}\" es un proceso protegido del sistema y no puede cerrarse.",
+            name
+        ));
     }
 
     if process.kill() {
@@ -127,16 +142,15 @@ fn kill_process(state: tauri::State<AppState>, pid: u32) -> Result<(), String> {
     }
 }
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LUID};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
 use windows::Win32::Security::{
-    AdjustTokenPrivileges, GetTokenInformation, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES,
-    SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_PRIVILEGES,
-    TOKEN_QUERY, TokenElevation,
+    AdjustTokenPrivileges, GetTokenInformation, LookupPrivilegeValueW, TokenElevation,
+    LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION,
+    TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_NORMAL;
+
 use windows::core::{PCSTR, PCWSTR};
 
 const SYSTEM_MEMORY_LIST_INFORMATION: u32 = 80;
@@ -144,8 +158,7 @@ const MEMORY_EMPTY_WORKING_SETS: u32 = 2;
 const MEMORY_FLUSH_MODIFIED_LIST: u32 = 3;
 const MEMORY_PURGE_STANDBY_LIST: u32 = 4;
 
-type NtSetSystemInformationFn =
-    unsafe extern "system" fn(u32, *mut core::ffi::c_void, u32) -> i32;
+type NtSetSystemInformationFn = unsafe extern "system" fn(u32, *mut core::ffi::c_void, u32) -> i32;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -173,28 +186,6 @@ fn is_elevated() -> bool {
     }
 }
 
-fn relaunch_as_admin() -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let exe_wide = wide(&exe.to_string_lossy());
-    let verb = wide("runas");
-
-    unsafe {
-        let result = ShellExecuteW(
-            HWND::default(),
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(exe_wide.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_NORMAL,
-        );
-
-        if (result.0 as isize) <= 32 {
-            return Err("Se canceló la solicitud de permisos de administrador.".into());
-        }
-    }
-    Ok(())
-}
-
 fn resolve_nt_set_system_information() -> Result<NtSetSystemInformationFn, String> {
     unsafe {
         let module_name = wide("ntdll.dll");
@@ -220,8 +211,11 @@ fn enable_privilege(name: &str) -> Result<(), String> {
 
         let wide_name = wide(name);
         let mut luid = LUID::default();
-        LookupPrivilegeValueW(PCWSTR::null(), PCWSTR(wide_name.as_ptr()), &mut luid)
-            .map_err(|e| format!("No se encontró el privilegio {name}: {e}"))?;
+        if let Err(e) = LookupPrivilegeValueW(PCWSTR::null(), PCWSTR(wide_name.as_ptr()), &mut luid)
+        {
+            let _ = CloseHandle(token_handle);
+            return Err(format!("No se encontró el privilegio {name}: {e}"));
+        }
 
         let mut tp = TOKEN_PRIVILEGES {
             PrivilegeCount: 1,
@@ -232,8 +226,11 @@ fn enable_privilege(name: &str) -> Result<(), String> {
         };
 
         let result = AdjustTokenPrivileges(token_handle, false, Some(&mut tp), 0, None, None);
+        let assignment_error = windows::Win32::Foundation::GetLastError();
         let _ = CloseHandle(token_handle);
-
+        if assignment_error.0 == 1300 {
+            return Err(format!("La cuenta no dispone del privilegio {name}."));
+        }
         result.map_err(|e| format!("No se pudo activar el privilegio {name}: {e}"))
     }
 }
@@ -247,7 +244,9 @@ fn purge_memory_command(func: NtSetSystemInformationFn, mut command: u32) -> Res
         );
 
         if status != 0 {
-            return Err(format!("El sistema rechazó la operación (código {status})."));
+            return Err(format!(
+                "El sistema rechazó la operación (código {status})."
+            ));
         }
     }
     Ok(())
@@ -259,7 +258,7 @@ struct FreeRamProgress {
     label: String,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 struct FreeRamResult {
     message: String,
     freed_mb: i64,
@@ -267,282 +266,56 @@ struct FreeRamResult {
 }
 
 #[tauri::command]
-fn free_ram(app: tauri::AppHandle, state: tauri::State<AppState>) -> Result<FreeRamResult, String> {
-    if !is_elevated() {
-        relaunch_as_admin()?;
-        std::process::exit(0);
-    }
+async fn free_ram(app: tauri::AppHandle) -> Result<FreeRamResult, String> {
+    tauri::async_runtime::spawn_blocking(move || runtime::run_memory(&app, false))
+        .await
+        .map_err(|e| e.to_string())?
+}
 
+fn perform_memory_release(mut progress: impl FnMut(FreeRamProgress)) -> Result<(), String> {
+    if !is_elevated() {
+        return Err("La operación requiere permisos de administrador.".into());
+    }
+    let _guard = privileged::MemoryGuard::acquire()?;
     enable_privilege("SeProfileSingleProcessPrivilege")?;
     enable_privilege("SeIncreaseQuotaPrivilege")?;
-
-    let nt_set_system_information = resolve_nt_set_system_information()?;
-
-    let before_mb = {
-        let mut sys = state.sys.lock().unwrap();
-        sys.refresh_memory();
-        sys.used_memory() / 1024 / 1024
-    };
-
-    let _ = app.emit("free-ram-progress", FreeRamProgress {
-        stage: "working_sets".into(),
-        label: "Vaciando espacios de trabajo de procesos...".into(),
-    });
-    purge_memory_command(nt_set_system_information, MEMORY_EMPTY_WORKING_SETS)?;
-    std::thread::sleep(std::time::Duration::from_millis(450));
-
-    let _ = app.emit("free-ram-progress", FreeRamProgress {
-        stage: "modified_list".into(),
-        label: "Escribiendo páginas modificadas a disco...".into(),
-    });
-    purge_memory_command(nt_set_system_information, MEMORY_FLUSH_MODIFIED_LIST)?;
-    std::thread::sleep(std::time::Duration::from_millis(450));
-
-    let _ = app.emit("free-ram-progress", FreeRamProgress {
-        stage: "standby_list".into(),
-        label: "Purgando caché en espera (standby)...".into(),
-    });
-    purge_memory_command(nt_set_system_information, MEMORY_PURGE_STANDBY_LIST)?;
-    std::thread::sleep(std::time::Duration::from_millis(450));
-
-    let after_mb = {
-        let mut sys = state.sys.lock().unwrap();
-        sys.refresh_memory();
-        sys.used_memory() / 1024 / 1024
-    };
-
-    let freed_mb = before_mb as i64 - after_mb as i64;
-
-    let _ = app.emit("free-ram-progress", FreeRamProgress {
+    let function = resolve_nt_set_system_information()?;
+    for (command, stage, label) in [
+        (
+            MEMORY_EMPTY_WORKING_SETS,
+            "working_sets",
+            "Vaciando espacios de trabajo...",
+        ),
+        (
+            MEMORY_FLUSH_MODIFIED_LIST,
+            "modified_list",
+            "Escribiendo páginas modificadas...",
+        ),
+        (
+            MEMORY_PURGE_STANDBY_LIST,
+            "standby_list",
+            "Purgando caché en espera...",
+        ),
+    ] {
+        progress(FreeRamProgress {
+            stage: stage.into(),
+            label: label.into(),
+        });
+        purge_memory_command(function, command)?;
+    }
+    progress(FreeRamProgress {
         stage: "done".into(),
-        label: format!("Completado — {} MB liberados", freed_mb.max(0)),
+        label: "Operación completada; comprobando memoria en uso.".into(),
     });
-
-    Ok(FreeRamResult {
-        message: "Memoria liberada correctamente.".into(),
-        freed_mb,
-        after_mb,
-    })
-}
-
-use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE};
-use winreg::RegKey;
-
-const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const DISABLED_KEY_PATH: &str = r"Software\AppOptimizacion\DisabledStartup";
-
-#[derive(Clone, serde::Serialize)]
-struct StartupProgram {
-    name: String,
-    command: String,
-    location: String,
-    enabled: bool,
-}
-
-fn read_run_entries(hive: winreg::HKEY, location: &str) -> Vec<StartupProgram> {
-    let root = RegKey::predef(hive);
-    let mut out = Vec::new();
-
-    if let Ok(key) = root.open_subkey(RUN_KEY_PATH) {
-        for (name, _) in key.enum_values().filter_map(|r| r.ok()) {
-            if let Ok(command) = key.get_value::<String, _>(&name) {
-                out.push(StartupProgram {
-                    name,
-                    command,
-                    location: location.into(),
-                    enabled: true,
-                });
-            }
-        }
-    }
-    out
-}
-
-fn read_disabled_entries() -> Vec<StartupProgram> {
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let mut out = Vec::new();
-
-    if let Ok(key) = hkcu.open_subkey(DISABLED_KEY_PATH) {
-        for name in key.enum_keys().filter_map(|r| r.ok()) {
-            if let Ok(sub) = key.open_subkey(&name) {
-                let command: String = sub.get_value("command").unwrap_or_default();
-                let location: String = sub.get_value("location").unwrap_or_else(|_| "HKCU".into());
-                out.push(StartupProgram { name, command, location, enabled: false });
-            }
-        }
-    }
-    out
-}
-
-#[tauri::command]
-fn get_startup_programs() -> Vec<StartupProgram> {
-    let mut all = read_run_entries(HKEY_CURRENT_USER, "HKCU");
-    all.extend(read_run_entries(HKEY_LOCAL_MACHINE, "HKLM"));
-    all.extend(read_disabled_entries());
-    all.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    all
-}
-
-#[tauri::command]
-fn toggle_startup_program(name: String, command: String, location: String, enable: bool) -> Result<(), String> {
-    if !is_elevated() {
-        relaunch_as_admin()?;
-        std::process::exit(0);
-    }
-
-    let hive = if location == "HKLM" { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER };
-    let root = RegKey::predef(hive);
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-
-    if enable {
-        let run_key = root
-            .open_subkey_with_flags(RUN_KEY_PATH, KEY_SET_VALUE)
-            .map_err(|e| format!("No se pudo abrir la llave de inicio: {e}"))?;
-        run_key
-            .set_value(&name, &command)
-            .map_err(|e| format!("No se pudo reactivar \"{name}\": {e}"))?;
-
-        if let Ok(disabled_root) = hkcu.open_subkey(DISABLED_KEY_PATH) {
-            let _ = disabled_root.delete_subkey_all(&name);
-        }
-    } else {
-        let (disabled_root, _) = hkcu
-            .create_subkey(DISABLED_KEY_PATH)
-            .map_err(|e| e.to_string())?;
-        let (entry, _) = disabled_root
-            .create_subkey(&name)
-            .map_err(|e| e.to_string())?;
-        entry.set_value("command", &command).map_err(|e| e.to_string())?;
-        entry.set_value("location", &location).map_err(|e| e.to_string())?;
-
-        if let Ok(run_key) = root.open_subkey_with_flags(RUN_KEY_PATH, KEY_SET_VALUE) {
-            let _ = run_key.delete_value(&name);
-        }
-    }
-
     Ok(())
 }
 
-use std::fs;
-use std::path::Path;
-
-#[derive(Clone, serde::Serialize)]
-struct TempCategory {
-    id: String,
-    label: String,
-    path: String,
-    size_mb: u64,
-    file_count: u64,
+fn run_manual_elevated() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let literal = exe.to_string_lossy().replace('\'', "''");
+    privileged::powershell(&format!("$ErrorActionPreference='Stop'; $p=Start-Process -FilePath '{}' -ArgumentList '--free-ram' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; if ($p.ExitCode -ne 0) {{ throw ('La liberación terminó con código ' + $p.ExitCode) }}", literal))?;
+    Ok(())
 }
-
-fn dir_stats(path: &Path) -> (u64, u64) {
-    let mut total_size: u64 = 0;
-    let mut count: u64 = 0;
-
-    if let Ok(entries) = fs::read_dir(path) {
-        for entry in entries.filter_map(|e| e.ok()) {
-            let entry_path = entry.path();
-            if entry_path.is_dir() {
-                let (s, c) = dir_stats(&entry_path);
-                total_size += s;
-                count += c;
-            } else if let Ok(meta) = entry.metadata() {
-                total_size += meta.len();
-                count += 1;
-            }
-        }
-    }
-
-    (total_size, count)
-}
-
-#[tauri::command]
-fn get_temp_categories() -> Vec<TempCategory> {
-    let mut categories = Vec::new();
-
-    if let Ok(user_temp) = std::env::var("TEMP") {
-        let (size, count) = dir_stats(Path::new(&user_temp));
-        categories.push(TempCategory {
-            id: "user_temp".into(),
-            label: "Temporales del usuario".into(),
-            path: user_temp,
-            size_mb: size / 1024 / 1024,
-            file_count: count,
-        });
-    }
-
-    let windows_temp = r"C:\Windows\Temp".to_string();
-    let (size, count) = dir_stats(Path::new(&windows_temp));
-    categories.push(TempCategory {
-        id: "windows_temp".into(),
-        label: "Temporales de Windows".into(),
-        path: windows_temp,
-        size_mb: size / 1024 / 1024,
-        file_count: count,
-    });
-
-    categories
-}
-
-#[derive(serde::Serialize)]
-struct CleanResult {
-    freed_mb: u64,
-    deleted_count: u64,
-    skipped_count: u64,
-}
-
-fn clean_dir_contents(path: &Path) -> CleanResult {
-    let mut freed: u64 = 0;
-    let mut deleted: u64 = 0;
-    let mut skipped: u64 = 0;
-
-    if let Ok(entries) = fs::read_dir(path) {
-        for entry in entries.filter_map(|e| e.ok()) {
-            let entry_path = entry.path();
-
-            if entry_path.is_dir() {
-                let sub_result = clean_dir_contents(&entry_path);
-                freed += sub_result.freed_mb;
-                deleted += sub_result.deleted_count;
-                skipped += sub_result.skipped_count;
-                let _ = fs::remove_dir(&entry_path);
-            } else if let Ok(meta) = entry.metadata() {
-                let size = meta.len();
-                match fs::remove_file(&entry_path) {
-                    Ok(_) => {
-                        freed += size;
-                        deleted += 1;
-                    }
-                    Err(_) => {
-                        skipped += 1;
-                    }
-                }
-            }
-        }
-    }
-
-    CleanResult {
-        freed_mb: freed / 1024 / 1024,
-        deleted_count: deleted,
-        skipped_count: skipped,
-    }
-}
-
-#[tauri::command]
-fn clean_temp_category(path: String) -> Result<CleanResult, String> {
-    if !is_elevated() {
-        relaunch_as_admin()?;
-        std::process::exit(0);
-    }
-
-    let target = Path::new(&path);
-    if !target.exists() {
-        return Err("La carpeta no existe.".into());
-    }
-
-    Ok(clean_dir_contents(target))
-}
-
 // ---- Analizador de espacio en disco ----
 
 #[derive(Clone, serde::Serialize)]
@@ -574,7 +347,10 @@ fn should_skip(path: &Path) -> bool {
 
     // Evita seguir junctions/symlinks: es la causa más común de recursión infinita en Windows.
     match fs::symlink_metadata(path) {
-        Ok(meta) => meta.file_type().is_symlink(),
+        Ok(meta) => {
+            use std::os::windows::fs::MetadataExt;
+            meta.file_attributes() & 0x400 != 0
+        }
         Err(_) => true, // si no se puede leer, mejor omitir que arriesgarse
     }
 }
@@ -658,7 +434,11 @@ fn mean_and_stddev(samples: &VecDeque<f32>) -> (f64, f64) {
         return (0.0, 0.0);
     }
     let mean: f64 = samples.iter().map(|&v| v as f64).sum::<f64>() / n;
-    let variance: f64 = samples.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / n;
+    let variance: f64 = samples
+        .iter()
+        .map(|&v| (v as f64 - mean).powi(2))
+        .sum::<f64>()
+        / n;
     (mean, variance.sqrt())
 }
 
@@ -674,19 +454,19 @@ struct AnomalyAlert {
 
 #[tauri::command]
 fn get_anomalies(state: tauri::State<AppState>) -> Vec<AnomalyAlert> {
-    let mut sys = state.sys.lock().unwrap();
-    sys.refresh_all();
+    let sys = state.sys.lock().unwrap();
 
     // Agrupa por nombre de proceso (puede haber varias instancias, ej. varios "chrome.exe")
     let mut aggregated: HashMap<String, (f32, u64)> = HashMap::new();
     for (_, process) in sys.processes() {
         let name = process.name().to_string_lossy().to_string();
         let entry = aggregated.entry(name).or_insert((0.0, 0));
-        entry.0 += process.cpu_usage();
+        entry.0 += process.cpu_usage() / sys.cpus().len().max(1) as f32;
         entry.1 += process.memory() / 1024 / 1024;
     }
 
     let mut history = state.history.lock().unwrap();
+    history.retain(|name, _| aggregated.contains_key(name));
     let mut alerts = Vec::new();
 
     for (name, (cpu, mem_mb)) in aggregated.iter() {
@@ -703,7 +483,11 @@ fn get_anomalies(state: tauri::State<AppState>) -> Vec<AnomalyAlert> {
 
             // RAM: solo alerta si el salto es grande Y relevante en términos absolutos (evita ruido en procesos que usan pocos MB)
             if mem_mean > 20.0 && (*mem_mb as f64) > mem_mean * 1.6 {
-                let severity = if (*mem_mb as f64) > mem_mean * 2.5 { "critical" } else { "warning" };
+                let severity = if (*mem_mb as f64) > mem_mean * 2.5 {
+                    "critical"
+                } else {
+                    "warning"
+                };
                 alerts.push(AnomalyAlert {
                     process_name: name.clone(),
                     metric: "ram".into(),
@@ -718,8 +502,15 @@ fn get_anomalies(state: tauri::State<AppState>) -> Vec<AnomalyAlert> {
             }
 
             // CPU: umbral absoluto también (evita marcar saltos de 0.1% a 0.3% como "anomalía")
-            if cpu_mean > 3.0 && (*cpu as f64) > cpu_mean as f64 + (cpu_std as f64 * 2.0).max(cpu_mean as f64 * 0.6) {
-                let severity = if (*cpu as f64) > cpu_mean as f64 * 2.5 { "critical" } else { "warning" };
+            if cpu_mean > 3.0
+                && (*cpu as f64)
+                    > cpu_mean as f64 + (cpu_std as f64 * 2.0).max(cpu_mean as f64 * 0.6)
+            {
+                let severity = if (*cpu as f64) > cpu_mean as f64 * 2.5 {
+                    "critical"
+                } else {
+                    "warning"
+                };
                 alerts.push(AnomalyAlert {
                     process_name: name.clone(),
                     metric: "cpu".into(),
@@ -766,7 +557,11 @@ fn get_disk_health() -> Vec<DiskHealth> {
         .map(|d| {
             let total = d.total_space() as f64 / 1024.0 / 1024.0 / 1024.0;
             let free = d.available_space() as f64 / 1024.0 / 1024.0 / 1024.0;
-            let used_pct = if total > 0.0 { (total - free) / total * 100.0 } else { 0.0 };
+            let used_pct = if total > 0.0 {
+                (total - free) / total * 100.0
+            } else {
+                0.0
+            };
 
             DiskHealth {
                 name: d.mount_point().to_string_lossy().to_string(),
@@ -779,12 +574,118 @@ fn get_disk_health() -> Vec<DiskHealth> {
         .collect()
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Command modes are resolved before creating a WebView or starting a sampler.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(mode) = args.first() {
+        let operation = match mode.as_str() {
+            "--free-ram" => Some(perform_memory_release(|_| {})),
+            "--install-helper" if is_elevated() => Some(privileged::task("install").map(|_| ())),
+            "--remove-helper" if is_elevated() => Some(privileged::task("remove").map(|_| ())),
+            "--remove-all-helpers" if is_elevated() => {
+                Some(privileged::task("remove-all").map(|_| ()))
+            }
+            "--install-helper" | "--remove-helper" | "--remove-all-helpers" => {
+                Some(Err("Se requiere administrador.".into()))
+            }
+            "--background" => None,
+            _ => Some(Err("Argumento no válido.".into())),
+        };
+        if let Some(result) = operation {
+            if let Err(error) = result {
+                eprintln!("{error}");
+                std::process::exit(20);
+            }
+            return;
+        }
+    }
+    let engine = runtime::Engine::load().expect("No se pudo abrir la carpeta de datos en D:");
+    let _instance = match privileged::app_instance() {
+        Ok(Some(g)) => g,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("{e}");
+            return;
+        }
+    };
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
+        .manage(engine)
         .manage(AppState {
             sys: Mutex::new(System::new_all()),
             history: Mutex::new(HashMap::new()),
+            snapshot: Mutex::new(None),
+        })
+        .setup(|app| {
+            use tauri::{
+                menu::{Menu, MenuItem},
+                tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+            };
+            let background = std::env::args().any(|a| a == "--background");
+            let window =
+                tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+                    .data_directory(app.state::<runtime::Engine>().data_dir.join("webview"))
+                    .visible(!background)
+                    .build()?;
+            let open = MenuItem::with_id(app, "open", "Abrir AppOptimización", true, None::<&str>)?;
+            let pause = MenuItem::with_id(
+                app,
+                "pause",
+                "Pausar / reanudar automatización",
+                true,
+                None::<&str>,
+            )?;
+            let quit = MenuItem::with_id(app, "quit", "Salir", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open, &pause, &quit])?;
+            let mut tray = TrayIconBuilder::with_id("main-tray")
+                .menu(&menu)
+                .tooltip("AppOptimización 3.0")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "open" => show_main(app),
+                    "pause" => {
+                        let paused = !app.state::<runtime::Engine>().status().paused;
+                        runtime::set_automation_paused(app.clone(), app.state(), paused);
+                    }
+                    "quit" => app.exit(0),
+                    _ => (),
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if matches!(
+                        event,
+                        TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        }
+                    ) {
+                        show_main(tray.app_handle());
+                    }
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            tray.build(app)?;
+            let handle = app.handle().clone();
+            window.on_window_event(move |event| {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    let engine = handle.state::<runtime::Engine>();
+                    let settings = engine.status().settings;
+                    if settings.close_to_tray {
+                        api.prevent_close();
+                        if !settings.close_notice_seen {
+                            // Keep the first notice in the visible app, even if notifications are disabled.
+                            let _ = handle.emit("close-notice", ());
+                        } else if let Some(window) = handle.get_webview_window("main") {
+                            let _ = window.hide();
+                        }
+                    } else {
+                        handle.exit(0);
+                    }
+                }
+            });
+            runtime::start(app.handle().clone());
+            Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             greet,
@@ -799,8 +700,34 @@ pub fn run() {
             get_drives,
             get_folder_sizes,
             get_anomalies,
-            get_disk_health
+            get_disk_health,
+            runtime::get_runtime_status,
+            runtime::get_snapshot,
+            runtime::save_settings,
+            runtime::set_automation_paused,
+            runtime::configure_helper,
+            acknowledge_close
         ])
         .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .expect("Error al iniciar AppOptimización");
+}
+
+fn show_main(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+#[tauri::command]
+fn acknowledge_close(app: tauri::AppHandle) -> Result<(), String> {
+    let engine = app.state::<runtime::Engine>();
+    let mut settings = engine.status().settings;
+    settings.close_notice_seen = true;
+    runtime::save_settings(app.clone(), app.state(), settings)?;
+    if let Some(window) = app.get_webview_window("main") {
+        window.hide().map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }

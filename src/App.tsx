@@ -1,6 +1,8 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo} from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import SettingsView, { AutomationSummary } from "./SettingsView";
+import type { RuntimeStatus } from "./runtimeTypes";
 import "./App.css";
 
 interface SystemInfo {
@@ -11,6 +13,7 @@ interface SystemInfo {
 
 interface ProcessInfo {
   pid: number;
+  start_time: number;
   name: string;
   memory_mb: number;
   cpu_usage: number;
@@ -41,6 +44,7 @@ interface TempCategory {
   path: string;
   size_mb: number;
   file_count: number;
+  scan_error: string | null;
 }
 
 interface CleanResult {
@@ -73,7 +77,7 @@ interface DiskHealth {
 }
 
 type SortKey = "memory_mb" | "cpu_usage" | "name";
-type View = "dashboard" | "processes" | "startup" | "temp" | "disk" | "anomalies" | "health";
+type View = "dashboard" | "processes" | "startup" | "temp" | "disk" | "anomalies" | "health" | "settings";
 
 function Gauge({ label, value, max, unit, displayValue }: { label: string; value: number; max: number; unit: string; displayValue: string }) {
   const pct = Math.min(100, (value / max) * 100);
@@ -105,6 +109,7 @@ const NAV_ITEMS: { id: View; label: string }[] = [
   { id: "temp", label: "Archivos temporales" },
   { id: "disk", label: "Espacio en disco" },
   { id: "anomalies", label: "Anomalías" },
+  { id: "settings", label: "Ajustes" },
 ];
 
 function formatSize(mb: number): string {
@@ -138,30 +143,41 @@ function App() {
 
   const [anomalies, setAnomalies] = useState<AnomalyAlert[]>([]);
   const [diskHealth, setDiskHealth] = useState<DiskHealth[]>([]);
+  const [runtime, setRuntime] = useState<RuntimeStatus | null>(null);
+  const [closeNotice, setCloseNotice] = useState(false);
 
   useEffect(() => {
-    const fetchData = async () => {
-      const info = await invoke<SystemInfo>("get_system_info");
-      setSysInfo(info);
-      const procs = await invoke<ProcessInfo[]>("get_processes");
-      setProcesses(procs);
-      const anom = await invoke<AnomalyAlert[]>("get_anomalies");
-      setAnomalies(anom);
-      const disks = await invoke<DiskHealth[]>("get_disk_health");
-      setDiskHealth(disks);
+    type Snapshot = { system: SystemInfo; processes: ProcessInfo[]; anomalies: AnomalyAlert[]; disks: DiskHealth[] };
+    let active = true;
+    const unsubscribers: (() => void)[] = [];
+    const apply = (snapshot: Snapshot | null) => {
+      if (!active || !snapshot) return;
+      setSysInfo(snapshot.system); setProcesses(snapshot.processes);
+      setAnomalies(snapshot.anomalies); setDiskHealth(snapshot.disks);
     };
-
-    fetchData();
-    const interval = setInterval(fetchData, 2000);
-    return () => clearInterval(interval);
+    const subscribe = async () => {
+      for (const promise of [
+        listen<Snapshot>("system-snapshot", e => apply(e.payload)),
+        listen<RuntimeStatus>("runtime-status", e => { if (active) setRuntime(e.payload); }),
+        listen("close-notice", () => { if (active) setCloseNotice(true); }),
+        listen<FreeRamProgress>("free-ram-progress", e => { if (active) setProgressSteps(previous => [...previous.slice(-8), e.payload]); }),
+      ]) {
+        const unsubscribe = await promise;
+        if (active) unsubscribers.push(unsubscribe); else unsubscribe();
+      }
+      const [snapshot, status] = await Promise.all([invoke<Snapshot | null>("get_snapshot"), invoke<RuntimeStatus>("get_runtime_status")]);
+      apply(snapshot); if (active) setRuntime(status);
+    };
+    subscribe().catch(error => { if (active) setFeedback({ type: "error", text: String(error) }); });
+    return () => { active = false; unsubscribers.forEach(unsubscribe => unsubscribe()); };
   }, []);
 
   useEffect(() => {
-    invoke<StartupProgram[]>("get_startup_programs").then(setStartupPrograms);
-  }, []);
+    invoke<StartupProgram[]>("get_startup_programs").then(setStartupPrograms).catch(error => setFeedback({ type: "error", text: String(error) }));
+  }, [view]);
 
   useEffect(() => {
-    invoke<string[]>("get_drives").then(setDrives);
+    invoke<string[]>("get_drives").then(setDrives).catch(error => setFeedback({ type: "error", text: String(error) }));
   }, []);
 
   useEffect(() => {
@@ -237,7 +253,7 @@ function App() {
 
     setKillingPid(p.pid);
     try {
-      await invoke("kill_process", { pid: p.pid });
+      await invoke("kill_process", { pid: p.pid, startTime: p.start_time });
       setFeedback({ type: "success", text: `"${p.name}" fue cerrado correctamente.` });
       setProcesses((prev) => prev.filter((x) => x.pid !== p.pid));
     } catch (err) {
@@ -251,18 +267,13 @@ function App() {
     setFreeing(true);
     setProgressSteps([]);
 
-    const unlisten = await listen<FreeRamProgress>("free-ram-progress", (event) => {
-      setProgressSteps((prev) => [...prev, event.payload]);
-    });
-
     try {
       const result = await invoke<FreeRamResult>("free_ram");
-      setFeedback({ type: "success", text: `${result.message} Se liberaron ${Math.max(result.freed_mb, 0)} MB.` });
+      setFeedback({ type: "success", text: result.message });
       setSysInfo((prev) => (prev ? { ...prev, used_ram_mb: result.after_mb } : prev));
     } catch (err) {
       setFeedback({ type: "error", text: String(err) });
     } finally {
-      unlisten();
       setFreeing(false);
       setTimeout(() => setProgressSteps([]), 2000);
     }
@@ -273,7 +284,6 @@ function App() {
     try {
       await invoke("toggle_startup_program", {
         name: p.name,
-        command: p.command,
         location: p.location,
         enable: !p.enabled,
       });
@@ -310,10 +320,10 @@ function App() {
 
     setCleaningId(cat.id);
     try {
-      const result = await invoke<CleanResult>("clean_temp_category", { path: cat.path });
+      const result = await invoke<CleanResult>("clean_temp_category", { categoryId: cat.id });
       setFeedback({
         type: "success",
-        text: `${cat.label}: se liberaron ${result.freed_mb} MB (${result.deleted_count} archivos borrados${result.skipped_count > 0 ? `, ${result.skipped_count} omitidos por estar en uso` : ""}).`,
+        text: `${cat.label}: se eliminaron aproximadamente ${result.freed_mb} MB (${result.deleted_count} archivos borrados${result.skipped_count > 0 ? `, ${result.skipped_count} elementos omitidos por protección, acceso o uso` : ""}).`,
       });
       handleScanTemp();
     } catch (err) {
@@ -400,11 +410,23 @@ function App() {
           ))}
         </nav>
         <div className="sidebar-footer">
-          <span className="status-dot" /> monitoreando en vivo
+          <span className="status-dot" /> v3.0 · monitoreo en Rust
         </div>
       </aside>
 
       <main className="content">
+        {closeNotice && <div className="close-notice" role="dialog" aria-modal="true" aria-labelledby="close-notice-title">
+          <div className="panel">
+            <h3 id="close-notice-title">La app seguirá activa en la bandeja</h3>
+            <p>Al cerrar esta ventana, AppOptimización continúa en segundo plano. Puedes abrirla, pausar la automatización o salir desde su icono junto al reloj.</p>
+            <button className="btn-scan" onClick={async () => {
+              try { await invoke("acknowledge_close"); setCloseNotice(false); }
+              catch (error) { setFeedback({ type: "error", text: String(error) }); }
+            }}>Entendido, continuar en segundo plano</button>
+            <button className="btn-scan" onClick={() => setCloseNotice(false)}>Mantener ventana abierta</button>
+          </div>
+        </div>}
+        {view === "settings" && <SettingsView status={runtime} onStatus={setRuntime} />}
         {feedback && (
           <div className={`feedback feedback--${feedback.type}`}>{feedback.text}</div>
         )}
@@ -430,10 +452,11 @@ function App() {
             </section>
 
             <div className="free-ram-block">
-              <button className="btn-free-ram" onClick={handleFreeRam} disabled={freeing}>
-                {freeing && <span className="spinner" />}
-                {freeing ? "Optimizando memoria..." : "Liberar RAM"}
+              <button className="btn-free-ram" onClick={handleFreeRam} disabled={freeing || runtime?.busy}>
+                {(freeing || runtime?.busy) && <span className="spinner" />}
+                {freeing || runtime?.busy ? "Liberando memoria..." : "Liberar RAM"}
               </button>
+              <p className="panel-subtext">Usar menos memoria no siempre hace que el equipo vaya más rápido. Puedes consultar el resultado en Ajustes.</p>
 
               {progressSteps.length > 0 && (
                 <div className="progress-console">
@@ -449,6 +472,7 @@ function App() {
                 </div>
               )}
             </div>
+            <section className="panel"><AutomationSummary status={runtime} /><button className="btn-scan" onClick={() => setView("settings")}>Abrir ajustes</button></section>
           </>
         )}
 
@@ -458,7 +482,7 @@ function App() {
             <section className="panel panel--table">
               <div className="panel-head">
                 <h2>Procesos activos</h2>
-                <span className="panel-subtext">{processes.length} en ejecución · top 20 por consumo</span>
+                <span className="panel-subtext">{processes.length} en ejecución</span>
               </div>
               <table className="process-table">
                 <thead>
@@ -511,6 +535,7 @@ function App() {
         {view === "startup" && (
           <>
             <h2 className="view-title">Inicio de Windows</h2>
+            <p className="panel-subtext">Las entradas HKCU usan tus permisos actuales. Modificar entradas HKLM requiere ejecutar la app como administrador.</p>
             <section className="panel panel--table">
               <div className="panel-head">
                 <h2>Programas de inicio</h2>
@@ -526,7 +551,7 @@ function App() {
                 </thead>
                 <tbody>
                   {startupPrograms.map((p) => (
-                    <tr key={p.name}>
+                    <tr key={`${p.location}:${p.name}`}>
                       <td className="col-name">{p.name}</td>
                       <td className="col-name">
                         <span className="badge-location">{p.location}</span>
@@ -551,6 +576,7 @@ function App() {
         {view === "temp" && (
           <>
             <h2 className="view-title">Archivos temporales</h2>
+            <p className="panel-subtext">La limpieza respeta los permisos actuales de Windows; se omiten enlaces, archivos en uso y elementos protegidos.</p>
             <section className="panel panel--table">
               <div className="panel-head">
                 <h2>Categorías</h2>
@@ -574,7 +600,7 @@ function App() {
                   <tbody>
                     {tempCategories.map((cat) => (
                       <tr key={cat.id}>
-                        <td className="col-name">{cat.label}</td>
+                        <td className="col-name">{cat.label}{cat.scan_error && <p className="panel-subtext">{cat.scan_error}</p>}</td>
                         <td className="col-num">{cat.file_count}</td>
                         <td className="col-num">{cat.size_mb} MB</td>
                         <td className="col-action">
@@ -692,7 +718,7 @@ function App() {
               <div className="panel-head">
                 <h2>Comportamiento fuera de lo normal</h2>
                 <span className="panel-subtext">
-                  Comparado contra el historial de cada proceso (últimos ~60s)
+                  Comparado contra las últimas 30 muestras con la ventana visible
                 </span>
               </div>
 
@@ -730,7 +756,7 @@ function App() {
                 </div>
                 <div>
                   <span className={`score-grade score-grade--${healthScore.gradeLevel}`}>{healthScore.grade}</span>
-                  <p className="panel-subtext">Basado en 5 factores, actualizado en vivo</p>
+                  <p className="panel-subtext">Indicador orientativo de carga basado en 5 factores. No es un diagnóstico del equipo.</p>
                 </div>
               </div>
             </section>
